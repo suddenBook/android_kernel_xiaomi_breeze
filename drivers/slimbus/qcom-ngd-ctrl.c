@@ -1022,7 +1022,6 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		mutex_unlock(&ctrl->tx_lock);
 		return -ENOMEM;
 	}
-	mutex_unlock(&ctrl->tx_lock);
 
 	if (txn->mt == SLIM_MSG_MT_CORE &&
 		(txn->mc == SLIM_MSG_MC_CONNECT_SOURCE ||
@@ -1040,6 +1039,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			txn->mc = SLIM_USR_MC_DISCONNECT_PORT;
 			break;
 		default:
+			mutex_unlock(&ctrl->tx_lock);
 			return -EINVAL;
 		}
 
@@ -1055,6 +1055,7 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 		ret = slim_alloc_txn_tid(sctrl, txn);
 		if (ret) {
 			SLIM_ERR(ctrl, "Unable to allocate TID\n");
+			mutex_unlock(&ctrl->tx_lock);
 			return ret;
 		}
 
@@ -1095,10 +1096,6 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 			memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 	}
 
-	if (!mutex_trylock(&ctrl->tx_lock)) {
-		SLIM_ERR(ctrl, "ngd going down due SSR/PDR, try again! skipping tx msg post\n");
-		return -EAGAIN;
-	}
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
 		mutex_unlock(&ctrl->tx_lock);
@@ -2278,7 +2275,18 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
 		mutex_unlock(&ctrl->suspend_resume_lock);
 		return 0;
 	}
+
+	/* Acquire tx_lock to prevent new messages during DMA exit */
+	if (!mutex_trylock(&ctrl->tx_lock)) {
+		mutex_unlock(&ctrl->suspend_resume_lock);
+		SLIM_INFO(ctrl, "TX in progress, deferring suspend\n");
+		pm_runtime_mark_last_busy(dev);
+		return -EBUSY;
+	}
+
 	qcom_slim_ngd_exit_dma(ctrl);
+
+	mutex_unlock(&ctrl->tx_lock);
 
 	qcom_slim_ngd_disable_irq(ctrl);
 	writel_relaxed(0x0, ngd->base + NGD_INT_EN);
