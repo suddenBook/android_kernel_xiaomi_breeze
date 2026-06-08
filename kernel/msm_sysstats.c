@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
 #include <linux/kernel.h>
@@ -187,6 +187,7 @@ static unsigned long get_task_unreclaimable_info(struct task_struct *task)
 	unsigned long size = 0;
 	int ret = 0;
 
+	rcu_read_lock();
 	for_each_thread(task, thread) {
 		/* task is already locked don't lock/unlock again. */
 		if (task != thread)
@@ -202,6 +203,7 @@ static unsigned long get_task_unreclaimable_info(struct task_struct *task)
 		if (ret)
 			break;
 	}
+	rcu_read_unlock();
 
 	return size >> PAGE_SHIFT;
 }
