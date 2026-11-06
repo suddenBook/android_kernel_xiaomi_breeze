@@ -185,11 +185,12 @@ EXPORT_SYMBOL_GPL(clk_post_change_regmap);
  *
  * @hw: clk to operate on
  *
- * Prepare the clock by updating the vdd_level to level required by
- * the current rate of the clock if it hasn't been initialized before.
- * Vdd_level and level required by current clock rate mismatches can
- * occur due to error cases and upon initial clock registration
- * if the clock becomes an orphan and is later reparented.
+ * Prepare the clock by raising the vdd_level to the level required by
+ * the current rate of the clock. Vdd_level and level required by current
+ * clock rate mismatches can occur due to error cases, upon initial clock
+ * registration if the clock becomes an orphan and is later reparented,
+ * when the clock gets another parent, and when its consumer switches the
+ * rate itself.
  *
  * Returns 0 on success, -EERROR otherwise.
  */
@@ -206,12 +207,12 @@ int clk_prepare_regmap(struct clk_hw *hw)
 	if (vdd_level < 0)
 		return vdd_level;
 
-	if (rclk->vdd_data.vdd_level == 0)
+	/*
+	 * The rate can change without clk_pre_change_regmap(), so vote for
+	 * what the current rate needs.
+	 */
+	if (vdd_level > rclk->vdd_data.vdd_level)
 		rclk->vdd_data.vdd_level = vdd_level;
-
-	WARN(vdd_level > rclk->vdd_data.vdd_level,
-	     "%s level:%d > vdd_level:%d\n", clk_hw_get_name(hw),
-	     vdd_level, rclk->vdd_data.vdd_level);
 
 	return clk_vote_vdd_level(&rclk->vdd_data, rclk->vdd_data.vdd_level);
 }
