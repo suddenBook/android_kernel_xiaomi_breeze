@@ -50,6 +50,11 @@
 #define BC_HBOOST_VMAX_CLAMP_NOTIFY	0x79
 #define BC_GENERIC_NOTIFY		0x80
 
+/* opcode for the additions of Xiaomi's firmware */
+#define BC_XM_STATUS_GET		0x50
+#define BC_XM_STATUS_SET		0x51
+#define BC_XM_CHARGE_PUMP_FAULT		0x52
+
 /* Generic definitions */
 #define MAX_STR_LEN			128
 #define BC_WAIT_TIME_MS			1000
@@ -63,6 +68,7 @@ enum psy_type {
 	PSY_TYPE_BATTERY,
 	PSY_TYPE_USB,
 	PSY_TYPE_WLS,
+	PSY_TYPE_XM,
 	PSY_TYPE_MAX,
 };
 
@@ -138,6 +144,17 @@ enum wireless_property_id {
 	WLS_ADAP_TYPE,
 	WLS_CONN_TEMP,
 	WLS_PROP_MAX,
+};
+
+/*
+ * Properties of Xiaomi's firmware. Every phone has other numbers for them,
+ * these are the ones of breeze. Never add 22 and 27 here: they replace the
+ * measured temperature and the cycle count of the battery by a test value, and
+ * with them the limits that protect it.
+ */
+enum xm_property_id {
+	XM_LOW_BATTERY_STATE = 25,
+	XM_PROP_MAX,
 };
 
 enum {
@@ -240,7 +257,9 @@ struct psy_state {
 
 struct battery_chg_match_data {
 	const struct power_supply_desc	*batt_psy_desc;
+	/* NULL for a phone that can't charge wirelessly */
 	const struct power_supply_desc	*wls_psy_desc;
+	bool				xiaomi_fw;
 };
 
 struct battery_chg_dev {
@@ -759,9 +778,25 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		break;
+	case BC_XM_STATUS_GET:
+		pst = &bcdev->psy_list[PSY_TYPE_XM];
+		if (validate_message(bcdev, resp_msg, len) &&
+		    resp_msg->property_id < pst->prop_count) {
+			pst->prop[resp_msg->property_id] = resp_msg->value;
+			ack_set = true;
+		}
+
+		break;
+	case BC_XM_CHARGE_PUMP_FAULT:
+		/* Sent on its own, the number is the kind of fault */
+		if (len == sizeof(struct battery_charger_notify_msg))
+			pr_warn_ratelimited("Charge pump fault %u\n",
+				((struct battery_charger_notify_msg *)data)->notification);
+		break;
 	case BC_BATTERY_STATUS_SET:
 	case BC_USB_STATUS_SET:
 	case BC_WLS_STATUS_SET:
+	case BC_XM_STATUS_SET:
 		if (validate_message(bcdev, data, len))
 			ack_set = true;
 
@@ -1675,6 +1710,11 @@ static const struct battery_chg_match_data battery_chg_match_data_waipio = {
 	.wls_psy_desc		= &wls_psy_desc_waipio,
 };
 
+static const struct battery_chg_match_data battery_chg_match_data_breeze = {
+	.batt_psy_desc		= &batt_psy_desc_waipio,
+	.xiaomi_fw		= true,
+};
+
 static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 {
 	struct power_supply_config psy_cfg = {};
@@ -1691,15 +1731,18 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 		return rc;
 	}
 
-	bcdev->psy_list[PSY_TYPE_WLS].psy =
-		devm_power_supply_register(bcdev->dev,
+	if (bcdev->match_data->wls_psy_desc) {
+		bcdev->psy_list[PSY_TYPE_WLS].psy =
+			devm_power_supply_register(bcdev->dev,
 						bcdev->match_data->wls_psy_desc,
 						&psy_cfg);
-	if (IS_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy)) {
-		rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy);
-		bcdev->psy_list[PSY_TYPE_WLS].psy = NULL;
-		pr_err("Failed to register wireless power supply, rc=%d\n", rc);
-		return rc;
+		if (IS_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy)) {
+			rc = PTR_ERR(bcdev->psy_list[PSY_TYPE_WLS].psy);
+			bcdev->psy_list[PSY_TYPE_WLS].psy = NULL;
+			pr_err("Failed to register wireless power supply, rc=%d\n",
+				rc);
+			return rc;
+		}
 	}
 
 	bcdev->psy_list[PSY_TYPE_BATTERY].psy =
@@ -2833,6 +2876,9 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->psy_list[PSY_TYPE_WLS].prop_count = WLS_PROP_MAX;
 	bcdev->psy_list[PSY_TYPE_WLS].opcode_get = BC_WLS_STATUS_GET;
 	bcdev->psy_list[PSY_TYPE_WLS].opcode_set = BC_WLS_STATUS_SET;
+	bcdev->psy_list[PSY_TYPE_XM].prop_count = XM_PROP_MAX;
+	bcdev->psy_list[PSY_TYPE_XM].opcode_get = BC_XM_STATUS_GET;
+	bcdev->psy_list[PSY_TYPE_XM].opcode_set = BC_XM_STATUS_SET;
 
 	for (i = 0; i < PSY_TYPE_MAX; i++) {
 		bcdev->psy_list[i].prop =
@@ -2986,6 +3032,10 @@ static const struct of_device_id battery_chg_match_table[] = {
 	{
 		.compatible = "qcom,waipio-battery-charger",
 		.data = &battery_chg_match_data_waipio,
+	},
+	{
+		.compatible = "xiaomi,breeze-battery-charger",
+		.data = &battery_chg_match_data_breeze,
 	},
 	{},
 };
