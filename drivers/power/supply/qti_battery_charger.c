@@ -287,6 +287,10 @@ struct battery_chg_dev {
 	bool				initialized;
 	bool				notify_en;
 	bool				error_prop;
+	/* The request that waits for ack, and a lock against older answers */
+	spinlock_t			ack_lock;
+	u32				req_opcode;
+	u32				req_prop_id;
 	const struct battery_chg_match_data	*match_data;
 };
 
@@ -401,6 +405,7 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
 static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 				int len)
 {
+	struct battery_charger_req_msg *req_msg = data;
 	int rc;
 
 	/*
@@ -421,8 +426,13 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	}
 
 	mutex_lock(&bcdev->rw_lock);
+	spin_lock(&bcdev->ack_lock);
+	bcdev->req_opcode = req_msg->hdr.opcode;
+	/* Compared only for requests with a property, and those have this size */
+	bcdev->req_prop_id = len == sizeof(*req_msg) ? req_msg->property_id : 0;
 	reinit_completion(&bcdev->ack);
 	bcdev->error_prop = false;
+	spin_unlock(&bcdev->ack_lock);
 	rc = pmic_glink_write(bcdev->client, data, len);
 	if (!rc) {
 		rc = wait_for_completion_timeout(&bcdev->ack,
@@ -659,6 +669,14 @@ static bool validate_message(struct battery_chg_dev *bcdev,
 		return false;
 	}
 
+	/* A request that has timed out can still be answered */
+	if (resp_msg->hdr.opcode != bcdev->req_opcode ||
+	    resp_msg->property_id != bcdev->req_prop_id) {
+		pr_warn_ratelimited("Late response for opcode %#x prop_id %u\n",
+			resp_msg->hdr.opcode, resp_msg->property_id);
+		return false;
+	}
+
 	if (resp_msg->ret_code) {
 		pr_err_ratelimited("Error in response for opcode %#x prop_id %u, rc=%d\n",
 			resp_msg->hdr.opcode, resp_msg->property_id,
@@ -690,7 +708,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		/* Handle model response uniquely as it's a string */
 		if (pst->model && len == sizeof(*model_resp_msg)) {
 			memcpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
-			ack_set = true;
+			ack_set = bcdev->req_prop_id == BATT_MODEL_NAME;
 			bcdev->debug_battery_detected = !strcmp(pst->model,
 					MODEL_DEBUG_BOARD);
 			break;
@@ -786,7 +804,8 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	}
 
-	if (ack_set || bcdev->error_prop)
+	if (resp_msg->hdr.opcode == bcdev->req_opcode &&
+	    (ack_set || bcdev->error_prop))
 		complete(&bcdev->ack);
 }
 
@@ -974,10 +993,13 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 	}
 	up_read(&bcdev->state_sem);
 
-	if (hdr->opcode == BC_NOTIFY_IND)
+	if (hdr->opcode == BC_NOTIFY_IND) {
 		handle_notification(bcdev, data, len);
-	else
+	} else {
+		spin_lock(&bcdev->ack_lock);
 		handle_message(bcdev, data, len);
+		spin_unlock(&bcdev->ack_lock);
+	}
 
 	return 0;
 }
@@ -2684,6 +2706,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&bcdev->rw_lock);
+	spin_lock_init(&bcdev->ack_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
