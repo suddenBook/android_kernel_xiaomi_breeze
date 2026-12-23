@@ -2914,15 +2914,19 @@ static int battery_chg_probe(struct platform_device *pdev)
 		goto error;
 	}
 
-	pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
-	tcd = devm_thermal_of_cooling_device_register(dev, dev->of_node,
-			(char *)pst->psy->desc->name, bcdev, &battery_tcd_ops);
-	if (IS_ERR_OR_NULL(tcd)) {
-		rc = PTR_ERR_OR_ZERO(tcd);
-		dev_err(dev, "Failed to register thermal cooling device rc=%d\n",
-			rc);
-		class_unregister(&bcdev->battery_class);
-		goto error;
+	/* Without thermal levels there is nothing to set */
+	if (bcdev->num_thermal_levels > 0) {
+		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+		tcd = devm_thermal_of_cooling_device_register(dev, dev->of_node,
+				(char *)pst->psy->desc->name, bcdev,
+				&battery_tcd_ops);
+		if (IS_ERR_OR_NULL(tcd)) {
+			rc = PTR_ERR_OR_ZERO(tcd);
+			dev_err(dev, "Failed to register thermal cooling device rc=%d\n",
+				rc);
+			class_unregister(&bcdev->battery_class);
+			goto error;
+		}
 	}
 
 	bcdev->wls_fw_update_time_ms = WLS_FW_UPDATE_TIME_MS;
