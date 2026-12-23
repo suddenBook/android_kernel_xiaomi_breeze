@@ -234,7 +234,7 @@ int qcom_wdt_pet_resume(struct device *dev)
 		if (wdog_data->hibernate || (pm_suspend_target_state == PM_SUSPEND_MEM) ||
 				(pm_suspend_target_state == PM_SUSPEND_TO_IDLE)) {
 			wdog_data->ops->set_bark_time(wdog_data->bark_time, wdog_data);
-			wdog_data->ops->set_bite_time(wdog_data->bark_time + 3 * 1000, wdog_data);
+			wdog_data->ops->set_bite_time(wdog_data->bark_time + 10 * 1000, wdog_data);
 			val |= BIT(UNMASKED_INT_EN);
 			wdog_data->ops->enable_wdt(val, wdog_data);
 			wdog_data->enabled = true;
@@ -781,7 +781,7 @@ static int qcom_wdt_init(struct msm_watchdog_data *wdog_dd,
 
 	delay_time = msecs_to_jiffies(wdog_dd->pet_time);
 	wdog_dd->ops->set_bark_time(wdog_dd->bark_time, wdog_dd);
-	wdog_dd->ops->set_bite_time(wdog_dd->bark_time + 3 * 1000, wdog_dd);
+	wdog_dd->ops->set_bite_time(wdog_dd->bark_time + 10 * 1000, wdog_dd);
 	wdog_dd->panic_blk.priority = INT_MAX - 1;
 	wdog_dd->panic_blk.notifier_call = qcom_wdt_panic_handler;
 	atomic_notifier_chain_register(&panic_notifier_list,
