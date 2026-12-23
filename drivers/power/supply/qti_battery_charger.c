@@ -295,6 +295,10 @@ struct battery_chg_dev {
 	u16				wls_fw_crc;
 	u32				wls_fw_update_time_ms;
 	struct notifier_block		reboot_notifier;
+	u32				adap_type;
+	struct delayed_work		low_battery_work;
+	int				low_checks;
+	bool				batt_empty;
 	/* Protects the limits of the charge current and the order in which they are sent */
 	struct mutex			fcc_lock;
 	struct delayed_work		fcc_work;
@@ -888,6 +892,8 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 					msecs_to_jiffies(USB_TYPE_RETRY_MS));
 		return;
 	}
+
+	bcdev->adap_type = pst->prop[USB_ADAP_TYPE];
 
 	battery_chg_set_charger(bcdev,
 		pst->prop[USB_ADAP_TYPE] == POWER_SUPPLY_USB_TYPE_PD_PPS);
@@ -1545,13 +1551,111 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+#define BATT_LOW_LEVEL		5
+#define BATT_LOW_VOLT_UV	3400000
+#define BATT_EMPTY_VOLT_UV	3250000
+#define BATT_RECOVERS_UA	100000
+/* One check per second */
+#define BATT_LOW_CHECKS		30
+#define BATT_EMPTY_CHECKS	3
+#define BATT_LOW_AWAKE_MS	1500
+
+/* Values of XM_LOW_BATTERY_STATE */
+enum {
+	BATT_STATE_OK,
+	BATT_STATE_LOW,
+	BATT_STATE_EMPTY,
+};
+
 static int battery_chg_level(struct battery_chg_dev *bcdev, u32 capacity)
 {
+	int level;
+
 	if (!bcdev->match_data->xiaomi_fw)
 		return DIV_ROUND_CLOSEST(capacity, 100);
 
 	/* As on stock, above 97 % is full. The firmware never goes below 1 % */
-	return capacity > 100 ? min((capacity + 99) / 98, 100U) : 1;
+	level = capacity > 100 ? min((capacity + 99) / 98, 100U) : 1;
+	if (level < BATT_LOW_LEVEL) {
+		pm_wakeup_dev_event(bcdev->dev, BATT_LOW_AWAKE_MS, true);
+		battery_chg_queue(bcdev, &bcdev->low_battery_work, MSEC_PER_SEC);
+	}
+
+	return bcdev->batt_empty ? 0 : level;
+}
+
+/*
+ * The firmware checks the voltage each time the charge is read. State 1 is
+ * between 3.25 and 3.4 V without a charger. Below 3.25 V the first three checks
+ * give state 0 and the following ones state 2, with a charger or without.
+ *
+ * Like HyperOS, call the battery empty 30 s after state 1 was seen with 1 % left,
+ * unless a charger is plugged in meanwhile. In state 2 do it after some more
+ * checks. Android shuts down when it sees 0 %. If nobody does, as in recovery,
+ * switch off in state 2 after another 30 s, before the voltage collapses.
+ */
+static void battery_chg_low_battery_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, low_battery_work);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	struct psy_state *xm = &bcdev->psy_list[PSY_TYPE_XM];
+	bool empty = bcdev->batt_empty;
+	u32 state;
+
+	/* The firmware checks the voltage that was read last, so read it first */
+	if (read_property_id(bcdev, pst, BATT_VOLT_NOW) ||
+	    read_property_id(bcdev, pst, BATT_CURR_NOW) ||
+	    read_property_id(bcdev, pst, BATT_CAPACITY) ||
+	    read_property_id(bcdev, xm, XM_LOW_BATTERY_STATE)) {
+		schedule_delayed_work(&bcdev->low_battery_work, 10 * HZ);
+		return;
+	}
+
+	state = xm->prop[XM_LOW_BATTERY_STATE];
+	/* Go on counting when the voltage rises again, or falls below 3.25 V */
+	if (state == BATT_STATE_OK && (bcdev->low_checks || bcdev->batt_empty ||
+				(pst->prop[BATT_VOLT_NOW] &&
+				 pst->prop[BATT_VOLT_NOW] < BATT_EMPTY_VOLT_UV)))
+		state = BATT_STATE_LOW;
+
+	/* A charger helps, and state 1 means nothing with more than 1 % */
+	if ((state == BATT_STATE_LOW &&
+	     (pst->prop[BATT_CAPACITY] > 100 ||
+	      bcdev->adap_type != POWER_SUPPLY_USB_TYPE_UNKNOWN)) ||
+	    (state == BATT_STATE_EMPTY &&
+	     (int)pst->prop[BATT_CURR_NOW] >= BATT_RECOVERS_UA))
+		state = BATT_STATE_OK;
+
+	bcdev->low_checks = state ? bcdev->low_checks + 1 : 0;
+	if (!state)
+		empty = false;
+	else if (bcdev->low_checks > (state == BATT_STATE_EMPTY ?
+				BATT_EMPTY_CHECKS : BATT_LOW_CHECKS))
+		empty = true;
+
+	if (empty != bcdev->batt_empty) {
+		pr_warn("Battery %s at %u uV\n",
+			empty ? "is empty" : "has recovered",
+			pst->prop[BATT_VOLT_NOW]);
+		bcdev->batt_empty = empty;
+		bcdev->low_checks = 0;
+		if (pst->psy)
+			power_supply_changed(pst->psy);
+	} else if (state == BATT_STATE_EMPTY &&
+		   bcdev->low_checks > BATT_LOW_CHECKS) {
+		pr_emerg("Battery is empty, switching off\n");
+		kernel_power_off();
+	}
+
+	/* Don't sleep over it */
+	if (state)
+		pm_wakeup_dev_event(bcdev->dev, BATT_LOW_AWAKE_MS, true);
+
+	if (state || pst->prop[BATT_VOLT_NOW] < BATT_LOW_VOLT_UV)
+		schedule_delayed_work(&bcdev->low_battery_work, HZ);
+	else if (pst->prop[BATT_CAPACITY] < BATT_LOW_LEVEL * 100)
+		schedule_delayed_work(&bcdev->low_battery_work, 10 * HZ);
 }
 
 static int battery_psy_get_prop(struct power_supply *psy,
@@ -2913,6 +3017,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
+	INIT_DELAYED_WORK(&bcdev->low_battery_work, battery_chg_low_battery_work);
 	bcdev->dev = dev;
 
 	rc = battery_chg_register_panel_notifier(bcdev);
@@ -3003,6 +3108,7 @@ error:
 	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
+	cancel_delayed_work_sync(&bcdev->low_battery_work);
 	complete(&bcdev->ack);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 reg_error:
@@ -3028,6 +3134,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
+	cancel_delayed_work_sync(&bcdev->low_battery_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 	return 0;
