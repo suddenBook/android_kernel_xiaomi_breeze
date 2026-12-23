@@ -1545,6 +1545,15 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	return rc;
 }
 
+static int battery_chg_level(struct battery_chg_dev *bcdev, u32 capacity)
+{
+	if (!bcdev->match_data->xiaomi_fw)
+		return DIV_ROUND_CLOSEST(capacity, 100);
+
+	/* As on stock, above 97 % is full. The firmware never goes below 1 % */
+	return capacity > 100 ? min((capacity + 99) / 98, 100U) : 1;
+}
+
 static int battery_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		union power_supply_propval *pval)
@@ -1575,7 +1584,7 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->strval = pst->model;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
-		pval->intval = DIV_ROUND_CLOSEST(pst->prop[prop_id], 100);
+		pval->intval = battery_chg_level(bcdev, pst->prop[prop_id]);
 		if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
 		   (bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100))
 			pval->intval = bcdev->fake_soc;
