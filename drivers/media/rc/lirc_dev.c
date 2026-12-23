@@ -21,6 +21,10 @@
 
 #define LIRCBUF_SIZE	1024
 
+/* The longest pattern that Android lets an app send */
+#define LIRC_TX_MAX_DURATION	MS_TO_US(2000)
+#define LIRC_TX_MAX_COUNT	4096
+
 static dev_t lirc_base_dev;
 
 /* Used to keep track of allocated lirc devices */
@@ -304,7 +308,7 @@ static ssize_t lirc_transmit(struct file *file, const char __user *buf,
 		}
 
 		count = n / sizeof(unsigned int);
-		if (count > LIRCBUF_SIZE || count % 2 == 0) {
+		if (count > LIRC_TX_MAX_COUNT || count % 2 == 0) {
 			ret = -EINVAL;
 			goto out_unlock;
 		}
@@ -317,7 +321,7 @@ static ssize_t lirc_transmit(struct file *file, const char __user *buf,
 	}
 
 	for (i = 0; i < count; i++) {
-		if (txbuf[i] > IR_MAX_DURATION - duration || !txbuf[i]) {
+		if (txbuf[i] > LIRC_TX_MAX_DURATION - duration || !txbuf[i]) {
 			ret = -EINVAL;
 			goto out_kfree;
 		}
