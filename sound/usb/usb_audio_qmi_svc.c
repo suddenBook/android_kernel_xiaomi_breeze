@@ -886,16 +886,21 @@ err:
 static int initialize_uadev_if_in_use(int card_num,
 		struct snd_usb_substream *subs, struct snd_usb_audio *chip)
 {
+	int num_intf = subs->dev->config->desc.bNumInterfaces;
+	struct intf_info *info;
+
 	uaudio_dbg("Device in use: card_num=%d, num_intf=%d",
-		card_num, subs->dev->config->desc.bNumInterfaces);
-	uadev[card_num].num_intf =
-		subs->dev->config->desc.bNumInterfaces;
-	uadev[card_num].info = kcalloc(uadev[card_num].num_intf,
-		sizeof(struct intf_info), GFP_KERNEL);
-	if (!uadev[card_num].info)
+		card_num, num_intf);
+	info = kcalloc(num_intf, sizeof(struct intf_info), GFP_KERNEL);
+	if (!info)
 		return -ENOMEM;
 
 	mutex_lock(&chip->mutex);
+	/* Earlier streams leave their info and device behind until unplug */
+	kfree(uadev[card_num].info);
+	usb_put_dev(uadev[card_num].udev);
+	uadev[card_num].info = info;
+	uadev[card_num].num_intf = num_intf;
 	uadev[card_num].udev = usb_get_dev(subs->dev);
 	mutex_unlock(&chip->mutex);
 	return 0;
