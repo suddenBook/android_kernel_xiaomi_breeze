@@ -154,8 +154,13 @@ enum wireless_property_id {
  */
 enum xm_property_id {
 	XM_LOW_BATTERY_STATE = 25,
+	XM_SMART_CHARGE,
 	XM_PROP_MAX,
 };
+
+/* XM_SMART_CHARGE takes the bit of one function, and bit 0 to switch it on */
+#define XM_SMART_CHARGE_ON		BIT(0)
+#define XM_SMART_CHARGE_DCP_2A		BIT(2)
 
 enum {
 	QTI_POWER_SUPPLY_USB_TYPE_HVDCP = 0x80,
@@ -299,6 +304,7 @@ struct battery_chg_dev {
 	struct delayed_work		low_battery_work;
 	int				low_checks;
 	bool				batt_empty;
+	bool				dcp_2a_en;
 	/* Protects the limits of the charge current and the order in which they are sent */
 	struct mutex			fcc_lock;
 	struct delayed_work		fcc_work;
@@ -1872,6 +1878,20 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	return 0;
 }
 
+/*
+ * The firmware takes 1.5 A from a charger that has nothing but 5 V, and 2 A if
+ * it is told to. A weak charger may lower its voltage or switch off then.
+ */
+static int battery_chg_set_dcp_2a(struct battery_chg_dev *bcdev, bool enable)
+{
+	if (!bcdev->match_data->xiaomi_fw)
+		return -EOPNOTSUPP;
+
+	return write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				XM_SMART_CHARGE, XM_SMART_CHARGE_DCP_2A |
+				(enable ? XM_SMART_CHARGE_ON : 0));
+}
+
 static void battery_chg_subsys_up_work(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work,
@@ -1896,6 +1916,9 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	if (bcdev->fcc_set)
 		battery_chg_update_fcc(bcdev);
 	mutex_unlock(&bcdev->fcc_lock);
+
+	if (bcdev->dcp_2a_en)
+		battery_chg_set_dcp_2a(bcdev, true);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -2628,6 +2651,37 @@ static ssize_t charging_enabled_show(const struct class *c,
 }
 static CLASS_ATTR_RW(charging_enabled);
 
+static ssize_t dcp_2a_en_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int rc;
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	rc = battery_chg_set_dcp_2a(bcdev, val);
+	if (rc < 0)
+		return rc;
+
+	bcdev->dcp_2a_en = val;
+
+	return count;
+}
+
+static ssize_t dcp_2a_en_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->dcp_2a_en);
+}
+static CLASS_ATTR_RW(dcp_2a_en);
+
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
 	&class_attr_resistance.attr,
@@ -2650,6 +2704,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
 	&class_attr_charging_enabled.attr,
+	&class_attr_dcp_2a_en.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
