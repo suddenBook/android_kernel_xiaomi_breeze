@@ -274,9 +274,12 @@ struct battery_chg_dev {
 	u16				wls_fw_crc;
 	u32				wls_fw_update_time_ms;
 	struct notifier_block		reboot_notifier;
+	/* Protects the limits of the charge current and the order in which they are sent */
+	struct mutex			fcc_lock;
+	struct delayed_work		fcc_work;
 	u32				thermal_fcc_ua;
 	u32				restrict_fcc_ua;
-	u32				last_fcc_ua;
+	bool				fcc_set;
 	u32				usb_icl_ua;
 	u32				thermal_fcc_step;
 	bool				restrict_chg_en;
@@ -1369,33 +1372,79 @@ static int get_charge_control_en(struct battery_chg_dev *bcdev)
 	return rc;
 }
 
-static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
-					u32 fcc_ua)
+/* Files and cooling devices are still in use while battery_chg_remove() runs */
+static void battery_chg_queue(struct battery_chg_dev *bcdev,
+				struct delayed_work *work, unsigned int delay_ms)
 {
+	down_read(&bcdev->state_sem);
+	if (bcdev->initialized)
+		schedule_delayed_work(work, msecs_to_jiffies(delay_ms));
+	up_read(&bcdev->state_sem);
+}
+
+/* Sends the charge current that follows from all limits */
+static int battery_chg_send_fcc(struct battery_chg_dev *bcdev)
+{
+	u32 fcc_ua = bcdev->thermal_fcc_ua;
 	int rc;
 
-	if (bcdev->restrict_chg_en) {
-		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
-		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
-	}
+	lockdep_assert_held(&bcdev->fcc_lock);
 
+	if (bcdev->restrict_chg_en)
+		fcc_ua = min(fcc_ua, bcdev->restrict_fcc_ua);
+
+	bcdev->fcc_set = true;
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_LIM, fcc_ua);
-	if (rc < 0) {
+	if (rc < 0)
 		pr_err("Failed to set FCC %u, rc=%d\n", fcc_ua, rc);
-	} else {
+	else
 		pr_debug("Set FCC to %u uA\n", fcc_ua);
-		bcdev->last_fcc_ua = fcc_ua;
-	}
 
 	return rc;
+}
+
+#define BATT_FCC_REPEAT_MS	5000
+
+/*
+ * A limit counts from the moment it is set, also if the message fails. It is
+ * sent once more in any case: the firmware goes to a current above 2 A in
+ * steps, and at their start it forgets a lower limit that arrives meanwhile
+ * and goes on to the higher one. After this time the steps are over, and a
+ * limit that is in force already changes nothing.
+ */
+static int battery_chg_update_fcc(struct battery_chg_dev *bcdev)
+{
+	int rc = battery_chg_send_fcc(bcdev);
+
+	/* The time counts from the last change */
+	cancel_delayed_work(&bcdev->fcc_work);
+	/* -ENODATA is an answer, a refusal that would only come again */
+	if (rc != -ENODATA)
+		battery_chg_queue(bcdev, &bcdev->fcc_work, BATT_FCC_REPEAT_MS);
+
+	return rc;
+}
+
+static void battery_chg_fcc_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, fcc_work);
+	int rc;
+
+	mutex_lock(&bcdev->fcc_lock);
+	rc = battery_chg_send_fcc(bcdev);
+	mutex_unlock(&bcdev->fcc_lock);
+
+	if (rc < 0 && rc != -ENODATA)
+		battery_chg_queue(bcdev, &bcdev->fcc_work, BATT_FCC_REPEAT_MS);
 }
 
 static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 					int val)
 {
 	int rc;
-	u32 fcc_ua, prev_fcc_ua;
+	u32 fcc_ua;
 
 	if (!bcdev->num_thermal_levels)
 		return 0;
@@ -1414,14 +1463,11 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 		fcc_ua = bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX]
 				- (bcdev->thermal_fcc_step * val);
 
-	prev_fcc_ua = bcdev->thermal_fcc_ua;
+	mutex_lock(&bcdev->fcc_lock);
 	bcdev->thermal_fcc_ua = fcc_ua;
-
-	rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
-	if (!rc)
-		bcdev->curr_thermal_level = val;
-	else
-		bcdev->thermal_fcc_ua = prev_fcc_ua;
+	bcdev->curr_thermal_level = val;
+	rc = battery_chg_update_fcc(bcdev);
+	mutex_unlock(&bcdev->fcc_lock);
 
 	return rc;
 }
@@ -1647,13 +1693,11 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
-	if (bcdev->last_fcc_ua) {
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->last_fcc_ua);
-		if (rc < 0)
-			pr_err("Failed to set FCC (%u uA), rc=%d\n",
-				bcdev->last_fcc_ua, rc);
-	}
+	/* The subsystem has forgotten the limit, also one of 0 mA */
+	mutex_lock(&bcdev->fcc_lock);
+	if (bcdev->fcc_set)
+		battery_chg_update_fcc(bcdev);
+	mutex_unlock(&bcdev->fcc_lock);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -2046,23 +2090,23 @@ static ssize_t restrict_cur_store(const struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	int rc;
-	u32 fcc_ua, prev_fcc_ua;
+	int rc = 0;
+	u32 fcc_ua;
 
-	if (kstrtou32(buf, 0, &fcc_ua) || fcc_ua > bcdev->thermal_fcc_ua)
+	if (kstrtou32(buf, 0, &fcc_ua))
 		return -EINVAL;
 
-	prev_fcc_ua = bcdev->restrict_fcc_ua;
-	bcdev->restrict_fcc_ua = fcc_ua;
-	if (bcdev->restrict_chg_en) {
-		rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
-		if (rc < 0) {
-			bcdev->restrict_fcc_ua = prev_fcc_ua;
-			return rc;
-		}
+	mutex_lock(&bcdev->fcc_lock);
+	if (fcc_ua > bcdev->thermal_fcc_ua) {
+		rc = -EINVAL;
+	} else {
+		bcdev->restrict_fcc_ua = fcc_ua;
+		if (bcdev->restrict_chg_en)
+			rc = battery_chg_update_fcc(bcdev);
 	}
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t restrict_cur_show(const struct class *c,
@@ -2088,13 +2132,12 @@ static ssize_t restrict_chg_store(const struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->fcc_lock);
 	bcdev->restrict_chg_en = val;
-	rc = __battery_psy_set_charge_current(bcdev, bcdev->restrict_chg_en ?
-			bcdev->restrict_fcc_ua : bcdev->thermal_fcc_ua);
-	if (rc < 0)
-		return rc;
+	rc = battery_chg_update_fcc(bcdev);
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t restrict_chg_show(const struct class *c,
@@ -2361,30 +2404,18 @@ static ssize_t charging_enabled_store(const struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	if (val) {
-		/*
-		 * Enable charging, i.e. set the restricted current back to
-		 * the thermal limit and unset the restriction boolean flag.
-		 */
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->thermal_fcc_ua);
-		if (rc < 0)
-			return rc;
-		bcdev->restrict_fcc_ua = bcdev->thermal_fcc_ua;
-		bcdev->restrict_chg_en = 0;
-	} else {
-		/*
-		 * Disable charging, i.e. set the restricted current to zero
-		 * and set the restriction boolean flag.
-		 */
-		rc = __battery_psy_set_charge_current(bcdev, 0 /* 0 uA */);
-		if (rc < 0)
-			return rc;
-		bcdev->restrict_fcc_ua = 0;
-		bcdev->restrict_chg_en = 1;
-	}
+	/*
+	 * To disable charging, set the restricted current to zero and the
+	 * restriction boolean flag. To enable it, set the restricted current
+	 * back to the thermal limit and unset the flag.
+	 */
+	mutex_lock(&bcdev->fcc_lock);
+	bcdev->restrict_fcc_ua = val ? bcdev->thermal_fcc_ua : 0;
+	bcdev->restrict_chg_en = !val;
+	rc = battery_chg_update_fcc(bcdev);
+	mutex_unlock(&bcdev->fcc_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t charging_enabled_show(const struct class *c,
@@ -2468,6 +2499,9 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 		return rc;
 	}
 
+	/* The limit without thermal levels, charging_enabled goes back to it */
+	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+
 	rc = of_property_count_elems_of_size(node, "qcom,thermal-mitigation",
 						sizeof(u32));
 	if (rc <= 0) {
@@ -2535,7 +2569,6 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 	}
 
 	bcdev->num_thermal_levels = len;
-	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
 
 	return 0;
 }
@@ -2720,6 +2753,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	mutex_init(&bcdev->rw_lock);
 	spin_lock_init(&bcdev->ack_lock);
+	mutex_init(&bcdev->fcc_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
@@ -2727,6 +2761,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
+	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
 	bcdev->dev = dev;
 
 	rc = battery_chg_register_panel_notifier(bcdev);
@@ -2812,6 +2847,7 @@ error:
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->battery_check_work);
+	cancel_delayed_work_sync(&bcdev->fcc_work);
 	complete(&bcdev->ack);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 reg_error:
@@ -2836,6 +2872,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
+	cancel_delayed_work_sync(&bcdev->fcc_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 	return 0;
