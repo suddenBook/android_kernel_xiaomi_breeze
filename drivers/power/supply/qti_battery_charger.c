@@ -256,13 +256,15 @@ struct battery_chg_dev {
 	struct dentry			*debugfs_dir;
 	void				*notifier_cookie;
 	u32				*thermal_levels;
+	/* Lower currents for all chargers without PPS, NULL if there is only one list */
+	u32				*qc_thermal_levels;
 	const char			*wls_fw_name;
 	int				curr_thermal_level;
 	int				num_thermal_levels;
 	int				shutdown_volt_mv;
 	atomic_t			state;
 	struct work_struct		subsys_up_work;
-	struct work_struct		usb_type_work;
+	struct delayed_work		usb_type_work;
 	struct work_struct		battery_check_work;
 	int				fake_soc;
 	bool				block_tx;
@@ -282,6 +284,7 @@ struct battery_chg_dev {
 	bool				fcc_set;
 	u32				usb_icl_ua;
 	u32				thermal_fcc_step;
+	bool				pps_charger;
 	bool				restrict_chg_en;
 	u8				chg_ctrl_start_thr;
 	u8				chg_ctrl_end_thr;
@@ -827,18 +830,32 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 
 static struct power_supply_desc usb_psy_desc;
 
+static void battery_chg_set_charger(struct battery_chg_dev *bcdev, bool pps);
+
+#define USB_TYPE_RETRY_MS	5000
+
 static void battery_chg_update_usb_type_work(struct work_struct *work)
 {
-	struct battery_chg_dev *bcdev = container_of(work,
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
 					struct battery_chg_dev, usb_type_work);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
 	int rc;
 
-	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
+	/* Without notifications nobody would hear of the next charger */
+	battery_chg_notify_enable(bcdev);
+	rc = bcdev->notify_en ? read_property_id(bcdev, pst, USB_ADAP_TYPE) :
+		-ETIMEDOUT;
 	if (rc < 0) {
 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
+		/* The charge current depends on it, and nobody else asks again */
+		if (rc != -ENODATA)
+			schedule_delayed_work(&bcdev->usb_type_work,
+					msecs_to_jiffies(USB_TYPE_RETRY_MS));
 		return;
 	}
+
+	battery_chg_set_charger(bcdev,
+		pst->prop[USB_ADAP_TYPE] == POWER_SUPPLY_USB_TYPE_PD_PPS);
 
 	if (pst->prop[USB_ADAP_TYPE] == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
 		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
@@ -969,7 +986,7 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
-		schedule_work(&bcdev->usb_type_work);
+		mod_delayed_work(system_wq, &bcdev->usb_type_work, 0);
 		break;
 	case BC_WLS_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
@@ -1440,11 +1457,38 @@ static void battery_chg_fcc_work(struct work_struct *work)
 		battery_chg_queue(bcdev, &bcdev->fcc_work, BATT_FCC_REPEAT_MS);
 }
 
+static u32 battery_chg_level_to_fcc(struct battery_chg_dev *bcdev, int level)
+{
+	if (bcdev->thermal_fcc_step)
+		return bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX]
+				- (bcdev->thermal_fcc_step * level);
+
+	if (bcdev->qc_thermal_levels && !bcdev->pps_charger)
+		return bcdev->qc_thermal_levels[level];
+
+	return bcdev->thermal_levels[level];
+}
+
+/* A level means another current with another charger */
+static void battery_chg_set_charger(struct battery_chg_dev *bcdev, bool pps)
+{
+	if (!bcdev->qc_thermal_levels)
+		return;
+
+	mutex_lock(&bcdev->fcc_lock);
+	if (bcdev->pps_charger != pps || !bcdev->fcc_set) {
+		bcdev->pps_charger = pps;
+		bcdev->thermal_fcc_ua = battery_chg_level_to_fcc(bcdev,
+						bcdev->curr_thermal_level);
+		battery_chg_update_fcc(bcdev);
+	}
+	mutex_unlock(&bcdev->fcc_lock);
+}
+
 static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 					int val)
 {
 	int rc;
-	u32 fcc_ua;
 
 	if (!bcdev->num_thermal_levels)
 		return 0;
@@ -1457,15 +1501,9 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	if (val < 0 || val > bcdev->num_thermal_levels)
 		return -EINVAL;
 
-	if (bcdev->thermal_fcc_step == 0)
-		fcc_ua = bcdev->thermal_levels[val];
-	else
-		fcc_ua = bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX]
-				- (bcdev->thermal_fcc_step * val);
-
 	mutex_lock(&bcdev->fcc_lock);
-	bcdev->thermal_fcc_ua = fcc_ua;
 	bcdev->curr_thermal_level = val;
+	bcdev->thermal_fcc_ua = battery_chg_level_to_fcc(bcdev, val);
 	rc = battery_chg_update_fcc(bcdev);
 	mutex_unlock(&bcdev->fcc_lock);
 
@@ -1684,7 +1722,11 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 					struct battery_chg_dev, subsys_up_work);
 	int rc;
 
+	/* A request while the link was down looks as if it had been sent */
+	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
+	/* Nothing tells of a charger that was changed before that */
+	mod_delayed_work(system_wq, &bcdev->usb_type_work, 0);
 
 	/*
 	 * Give some time after enabling notification so that USB adapter type
@@ -2477,6 +2519,56 @@ static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev)
 static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev) { }
 #endif
 
+/*
+ * Xiaomi has a list of currents for PPS chargers, with which the charge pump
+ * runs, and one for all others. An entry stands for a thermal level, the first
+ * one for the current without a thermal limit.
+ */
+static int battery_chg_parse_charger_levels(struct battery_chg_dev *bcdev)
+{
+	static const char * const names[] = {
+		"qcom,pps-thermal-mitigation", "qcom,qc-thermal-mitigation"
+	};
+	struct device_node *node = bcdev->dev->of_node;
+	u32 *levels[ARRAY_SIZE(names)];
+	int i, j, rc, len;
+
+	len = of_property_count_u32_elems(node, names[0]);
+	if (len <= 0)
+		return -ENOENT;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		levels[i] = devm_kcalloc(bcdev->dev, len, sizeof(u32),
+						GFP_KERNEL);
+		if (!levels[i])
+			return -ENOMEM;
+
+		if (of_property_count_u32_elems(node, names[i]) != len) {
+			pr_err("%s needs %d entries\n", names[i], len);
+			return -EINVAL;
+		}
+
+		rc = of_property_read_u32_array(node, names[i], levels[i], len);
+		if (rc < 0)
+			return rc;
+
+		for (j = 1; j < len; j++) {
+			if (levels[i][j] > levels[i][j - 1]) {
+				pr_err("%s should be in descending order\n",
+					names[i]);
+				return -EINVAL;
+			}
+		}
+	}
+
+	bcdev->thermal_levels = levels[0];
+	bcdev->qc_thermal_levels = levels[1];
+	bcdev->num_thermal_levels = len - 1;
+	bcdev->thermal_fcc_ua = battery_chg_level_to_fcc(bcdev, 0);
+
+	return 0;
+}
+
 static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 {
 	struct device_node *node = bcdev->dev->of_node;
@@ -2491,6 +2583,10 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 				&bcdev->shutdown_volt_mv);
 
 	bcdev->ship_mode_immediate = of_property_read_bool(node, "qcom,ship-mode-immediate");
+
+	rc = battery_chg_parse_charger_levels(bcdev);
+	if (rc != -ENOENT)
+		return rc;
 
 	rc = read_property_id(bcdev, pst, BATT_CHG_CTRL_LIM_MAX);
 	if (rc < 0) {
@@ -2759,7 +2855,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	init_completion(&bcdev->fw_buf_ack);
 	init_completion(&bcdev->fw_update_ack);
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
-	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
+	INIT_DELAYED_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
 	bcdev->dev = dev;
@@ -2834,7 +2930,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
 	device_init_wakeup(bcdev->dev, true);
-	schedule_work(&bcdev->usb_type_work);
+	schedule_delayed_work(&bcdev->usb_type_work, 0);
 
 	rc = get_charge_control_en(bcdev);
 	if (rc < 0)
@@ -2844,8 +2940,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 error:
 	battery_chg_close(bcdev);
 	pmic_glink_unregister_client(bcdev->client);
-	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
+	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
 	complete(&bcdev->ack);
@@ -2870,7 +2966,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	class_unregister(&bcdev->battery_class);
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->subsys_up_work);
-	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
