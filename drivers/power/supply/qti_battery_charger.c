@@ -406,7 +406,9 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 				int len)
 {
 	struct battery_charger_req_msg *req_msg = data;
-	int rc;
+	int rc = 0;
+
+	mutex_lock(&bcdev->rw_lock);
 
 	/*
 	 * When the subsystem goes down, it's better to return the last
@@ -417,15 +419,13 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
 		pr_debug("glink state is down\n");
 		up_read(&bcdev->state_sem);
-		return 0;
+		goto out;
 	}
 	up_read(&bcdev->state_sem);
 
-	if (bcdev->debug_battery_detected && bcdev->block_tx) {
-		return 0;
-	}
+	if (bcdev->debug_battery_detected && bcdev->block_tx)
+		goto out;
 
-	mutex_lock(&bcdev->rw_lock);
 	spin_lock(&bcdev->ack_lock);
 	bcdev->req_opcode = req_msg->hdr.opcode;
 	/* Compared only for requests with a property, and those have this size */
@@ -439,8 +439,8 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 					msecs_to_jiffies(BC_WAIT_TIME_MS));
 		if (!rc) {
 			pr_err("Error, timed out sending message\n");
-			mutex_unlock(&bcdev->rw_lock);
-			return -ETIMEDOUT;
+			rc = -ETIMEDOUT;
+			goto out;
 		}
 		rc = 0;
 
@@ -457,9 +457,22 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 			rc = -ENODATA;
 		}
 	}
+out:
 	mutex_unlock(&bcdev->rw_lock);
 
 	return rc;
+}
+
+/* Waits for the message that is on its way. No other follows on a closed link */
+static void battery_chg_close(struct battery_chg_dev *bcdev)
+{
+	down_write(&bcdev->state_sem);
+	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+	bcdev->initialized = false;
+	up_write(&bcdev->state_sem);
+
+	mutex_lock(&bcdev->rw_lock);
+	mutex_unlock(&bcdev->rw_lock);
 }
 
 static int write_property_id(struct battery_chg_dev *bcdev,
@@ -2794,11 +2807,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	return 0;
 error:
-	down_write(&bcdev->state_sem);
-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
-	bcdev->initialized = false;
-	up_write(&bcdev->state_sem);
-
+	battery_chg_close(bcdev);
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
@@ -2815,10 +2824,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 {
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
 
-	down_write(&bcdev->state_sem);
-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
-	bcdev->initialized = false;
-	up_write(&bcdev->state_sem);
+	battery_chg_close(bcdev);
 
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
