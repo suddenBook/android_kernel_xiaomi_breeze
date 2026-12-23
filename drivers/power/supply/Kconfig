@@ -435,6 +435,18 @@ config QTI_BATTERY_CHARGER
 	  To compile the driver as a module, choose M here: the module will be
 	  called qti_battery_charger.
 
+config BATTERY_XIAOMI_ID
+	tristate "Battery maker of Xiaomi phones"
+	depends on GPIOLIB && QCOM_SMEM
+	select CRC16
+	help
+	  Say Y here to read the maker of the battery from the DS28E30 in the
+	  battery pack and to pass it to the fuel gauge, which runs on a remote
+	  subsystem and chooses its battery profile by it.
+
+	  To compile the driver as a module, choose M here: the module will be
+	  called xiaomi_battery_id.
+
 config SCHGM_FLASH
 	tristate "charger flash"
 	depends on QTI_BATTERY_CHARGER
