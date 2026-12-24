@@ -402,6 +402,8 @@ no_mem:
 static void vx_check_drv(struct vx_platform_data *pd)
 {
 	struct vx_log log;
+	const char **drvs;
+	size_t ndrv;
 	int i, j, ret;
 
 	ret = read_vx_data(pd, &log);
@@ -410,12 +412,13 @@ static void vx_check_drv(struct vx_platform_data *pd)
 		return;
 	}
 
-	for (i = 0; i < pd->n_cxpc_drv; i++) {
+	drvs = vx_get_drvs_info(log.header.mode.type, pd, &ndrv);
+	for (i = 0; drvs && i < ndrv; i++) {
 		for (j = 0; j < log.loglines; j++) {
 			if (log.data[j].drv_vx[i] == 0)
 				break;
 			if (j == log.loglines - 1) {
-				pr_warn("DRV: %s has blocked power collapse\n", pd->cxpc_drvs[i]);
+				pr_warn("DRV: %s has blocked power collapse\n", drvs[i]);
 				trigger_dump(pd);
 			}
 		}
