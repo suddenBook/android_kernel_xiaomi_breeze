@@ -714,7 +714,7 @@ static int vx_resume(struct device *dev)
 	ktime_t time_delta_ms;
 	bool system_slept;
 	bool subsystem_slept;
-	bool aosd_enhancement;
+	bool aosd_enhancement = false;
 
 	if (!pd->debug_enable)
 		return 0;
@@ -728,9 +728,6 @@ static int vx_resume(struct device *dev)
 	if (system_slept)
 		goto exit;
 
-	if (aosd_enhancement)
-		pd->monitor_status = AOSS_SHUTDOWN_MSG;
-
 	subsystem_slept = has_subsystem_slept();
 	if (!subsystem_slept)
 		goto exit;
@@ -738,8 +735,8 @@ static int vx_resume(struct device *dev)
 	/* if monitor was set last time check DRVs blocking system sleep */
 	if (pd->monitor_status)
 		vx_check_drv(pd);
-	else
-		pd->monitor_status = CXPC_MSG;
+
+	pd->monitor_status = aosd_enhancement ? AOSS_SHUTDOWN_MSG : CXPC_MSG;
 
 	return 0;
 
