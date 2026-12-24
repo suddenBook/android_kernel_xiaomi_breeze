@@ -274,10 +274,18 @@ static int qcom_wdt_panic_handler(struct notifier_block *this,
 		pr_info("Triggering early bite\n");
 		qcom_wdt_trigger_bite();
 	}
-	if (panic_timeout == 0)
+	if (panic_timeout == 0) {
 		wdog_dd->ops->disable_wdt(wdog_dd);
-	else
+	} else {
 		qcom_wdt_reset_on_oops(wdog_dd, panic_timeout);
+		/* It is off while the system sleeps, but the restart needs it */
+		if (!wdog_dd->enabled) {
+			wdog_dd->ops->enable_wdt(BIT(EN) | BIT(UNMASKED_INT_EN),
+						 wdog_dd);
+			wdog_dd->ops->reset_wdt(wdog_dd);
+			wdog_dd->enabled = true;
+		}
+	}
 
 	return NOTIFY_DONE;
 }
