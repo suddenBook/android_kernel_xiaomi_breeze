@@ -41,6 +41,7 @@
 #define DEFAULT_DEBUG_TIME (10 * 1000)
 #define DEFAULT_TIMER (5000)
 #define MAX_DRV_NAMES	27
+#define DRV_WITHOUT_VOTE "-"
 
 #define read_word(base, itr) ({					\
 		u32 v;						\
@@ -112,6 +113,20 @@ static const char * const drv_names_waipio[] = {
 	"DEBUG", "GPU", "DISPLAY", "COMPUTE_DSP", "TME_SW", "TME_HW",
 	"MDM SW", "MDM HW", "WLAN RF", "WLAN BB", "DDR AUX", "ARC CPRF",
 	""
+};
+
+/*
+ * The firmware of ravelin numbers the DRVs alike in both modes. It counts those
+ * without a vote for AOSS sleep in every interval of that mode.
+ */
+static const char * const drv_names_ravelin[][MAX_DRV_NAMES] = {
+	[CXPC_DRV_NAME] = {"TZ", "L3", "HLOS", "HYP", "AUDIO", "AOP", "DEBUG", "RESERVED",
+			"DISPLAY", "RESERVED", "TME_HW", "TME_SW", "WPSS", "MDM SW",
+			"MDM HW", "WLAN RF", "WLAN BB", "DDR AUX", "ARC CPRF", ""},
+	[AOSS_DRV_NAME] = {DRV_WITHOUT_VOTE, DRV_WITHOUT_VOTE, "APPS", DRV_WITHOUT_VOTE,
+			"AUDIO", "AOP", "DEBUG", "RESERVED", "DISPLAY", DRV_WITHOUT_VOTE,
+			"TME", "TME", "WPSS", "MODEM", "MODEM", "WLAN RF", "WLAN BB",
+			DRV_WITHOUT_VOTE, ""},
 };
 
 static const char * const drv_names_kalama[][MAX_DRV_NAMES] = {
@@ -414,6 +429,9 @@ static void vx_check_drv(struct vx_platform_data *pd)
 
 	drvs = vx_get_drvs_info(log.header.mode.type, pd, &ndrv);
 	for (i = 0; drvs && i < ndrv; i++) {
+		if (!strcmp(drvs[i], DRV_WITHOUT_VOTE))
+			continue;
+
 		for (j = 0; j < log.loglines; j++) {
 			if (log.data[j].drv_vx[i] == 0)
 				break;
@@ -575,6 +593,8 @@ static void vx_create_debug_nodes(struct dentry *root, struct vx_platform_data *
 static const struct of_device_id drv_match_table[] = {
 	{ .compatible = "qcom,sys-pm-waipio",
 	  .data = drv_names_waipio },
+	{ .compatible = "qcom,sys-pm-ravelin",
+	  .data = drv_names_ravelin },
 	{ .compatible = "qcom,sys-pm-kalama",
 	  .data = drv_names_kalama },
 	{ .compatible = "qcom,sys-pm-pineapple",
