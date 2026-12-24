@@ -1842,11 +1842,15 @@ clk_rcg2_dfs_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 	return calc_rate(parent_rate, m, n, mode, pre_div);
 }
 
+/*
+ * The consumer switches the hardware to the new rate only after clk_set_rate()
+ * has returned, so the rate read back there is still the old one. A
+ * post_rate_change that goes by it would take back the vote for the new rate.
+ */
 static const struct clk_ops clk_rcg2_dfs_ops = {
 	.prepare = clk_prepare_regmap,
 	.unprepare = clk_unprepare_regmap,
 	.pre_rate_change = clk_pre_change_regmap,
-	.post_rate_change = clk_post_change_regmap,
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.determine_rate = clk_rcg2_dfs_determine_rate,
