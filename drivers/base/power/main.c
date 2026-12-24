@@ -561,6 +561,29 @@ static void dpm_watchdog_clear(struct dpm_watchdog *wd)
 #define dpm_watchdog_clear(x)
 #endif
 
+/**
+ * dpm_run_watched_callback - Run a callback under the PM watchdog.
+ * @cb: Callback of the "late", "noirq" or "early" phase, or NULL.
+ * @dev: Device to handle.
+ * @state: PM transition of the system being carried out.
+ * @info: Description of the callback for messages.
+ */
+static int dpm_run_watched_callback(pm_callback_t cb, struct device *dev,
+				    pm_message_t state, const char *info)
+{
+	int error;
+	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+
+	if (!cb)
+		return 0;
+
+	dpm_watchdog_set(&wd, dev);
+	error = dpm_run_callback(cb, dev, state, info);
+	dpm_watchdog_clear(&wd);
+
+	return error;
+}
+
 /*------------------------- Resume routines -------------------------*/
 
 /**
@@ -665,7 +688,7 @@ static void __device_resume_noirq(struct device *dev, pm_message_t state, bool a
 	}
 
 Run:
-	error = dpm_run_callback(callback, dev, state, info);
+	error = dpm_run_watched_callback(callback, dev, state, info);
 
 Skip:
 	dev->power.is_noirq_suspended = false;
@@ -815,7 +838,7 @@ static void __device_resume_early(struct device *dev, pm_message_t state, bool a
 	}
 
 Run:
-	error = dpm_run_callback(callback, dev, state, info);
+	error = dpm_run_watched_callback(callback, dev, state, info);
 
 Skip:
 	dev->power.is_late_suspended = false;
@@ -1244,7 +1267,7 @@ static int __device_suspend_noirq(struct device *dev, pm_message_t state, bool a
 	}
 
 Run:
-	error = dpm_run_callback(callback, dev, state, info);
+	error = dpm_run_watched_callback(callback, dev, state, info);
 	if (error) {
 		async_error = error;
 		log_suspend_abort_reason("Device %s failed to %s noirq: error %d",
@@ -1439,7 +1462,7 @@ static int __device_suspend_late(struct device *dev, pm_message_t state, bool as
 	}
 
 Run:
-	error = dpm_run_callback(callback, dev, state, info);
+	error = dpm_run_watched_callback(callback, dev, state, info);
 	if (error) {
 		async_error = error;
 		log_suspend_abort_reason("Device %s failed to %s late: error %d",
