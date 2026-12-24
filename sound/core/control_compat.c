@@ -176,8 +176,9 @@ static int get_ctl_type(struct snd_card *card, struct snd_ctl_elem_id *id,
 		return -ENOMEM;
 	info->id = *id;
 	err = snd_power_ref_and_wait(card);
-	if (!err)
-		err = kctl->info(kctl, info);
+	if (err < 0)
+		return err;
+	err = kctl->info(kctl, info);
 	snd_power_unref(card);
 	if (err >= 0) {
 		err = info->type;

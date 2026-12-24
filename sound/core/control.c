@@ -1165,8 +1165,9 @@ static int __snd_ctl_elem_info(struct snd_card *card,
 	info->access = 0;
 #endif
 	result = snd_power_ref_and_wait(card);
-	if (!result)
-		result = kctl->info(kctl, info);
+	if (result < 0)
+		return result;
+	result = kctl->info(kctl, info);
 	snd_power_unref(card);
 	if (result >= 0) {
 		snd_BUG_ON(info->access);
@@ -1255,8 +1256,9 @@ static int snd_ctl_elem_read(struct snd_card *card,
 	if (!snd_ctl_skip_validation(&info))
 		fill_remaining_elem_value(control, &info, pattern);
 	ret = snd_power_ref_and_wait(card);
-	if (!ret)
-		ret = kctl->get(kctl, control);
+	if (ret < 0)
+		return ret;
+	ret = kctl->get(kctl, control);
 	snd_power_unref(card);
 	if (ret < 0)
 		return ret;
@@ -1316,8 +1318,12 @@ static int snd_ctl_elem_write(struct snd_card *card, struct snd_ctl_file *file,
 
 	snd_ctl_build_ioff(&control->id, kctl, index_offset);
 	result = snd_power_ref_and_wait(card);
+	if (result < 0) {
+		up_write(&card->controls_rwsem);
+		return result;
+	}
 	/* validate input values */
-	if (IS_ENABLED(CONFIG_SND_CTL_INPUT_VALIDATION) && !result) {
+	if (IS_ENABLED(CONFIG_SND_CTL_INPUT_VALIDATION)) {
 		struct snd_ctl_elem_info info;
 
 		memset(&info, 0, sizeof(info));
@@ -1852,8 +1858,9 @@ static int call_tlv_handler(struct snd_ctl_file *file, int op_flag,
 		return -EPERM;
 
 	ret = snd_power_ref_and_wait(file->card);
-	if (!ret)
-		ret = kctl->tlv.c(kctl, op_flag, size, buf);
+	if (ret < 0)
+		return ret;
+	ret = kctl->tlv.c(kctl, op_flag, size, buf);
 	snd_power_unref(file->card);
 	return ret;
 }
