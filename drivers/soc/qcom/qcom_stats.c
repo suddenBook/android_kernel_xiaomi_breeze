@@ -866,7 +866,14 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 	void __iomem *reg = s->private;
 	u32 entry_count;
 	u64 accumulated_duration = 0, accumulated_duration_ddr_mode = 0;
-	int i, lpm_count = 0;
+	int i, ret, lpm_count = 0;
+
+	/* The firmware brings the durations up to date when it is asked to */
+	if (drv->config->read_ddr_votes) {
+		ret = qcom_stats_ddr_freqsync_msg();
+		if (ret)
+			return ret;
+	}
 
 	accumulated_duration = qcom_stats_fill_ddr_stats(reg, data, &entry_count);
 
