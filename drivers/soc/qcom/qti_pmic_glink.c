@@ -370,6 +370,7 @@ EXPORT_SYMBOL(pmic_glink_register_client);
  *
  * This function should be called by a client when it wants to unregister from
  * pmic_glink driver. Messages will not be routed to client after this is done.
+ * It waits for a message that is being delivered, so msg_cb can't call it.
  */
 int pmic_glink_unregister_client(struct pmic_glink_client *client)
 {
@@ -386,6 +387,9 @@ int pmic_glink_unregister_client(struct pmic_glink_client *client)
 	}
 	idr_remove(&client->pgdev->client_idr, client->id);
 	mutex_unlock(&client->pgdev->client_lock);
+
+	/* A message for this client may be on its way to msg_cb */
+	flush_work(&client->pgdev->rx_work);
 
 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
 	kfree(client->name);
