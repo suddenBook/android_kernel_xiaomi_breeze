@@ -159,8 +159,13 @@ enum xm_property_id {
 	XM_PROP_MAX,
 };
 
-/* XM_SMART_CHARGE takes the bit of one function, and bit 0 to switch it on */
+/*
+ * XM_SMART_CHARGE takes the bit of one function, and bit 0 to switch it on. The
+ * function that limits the charge while navigating takes a percentage from bit
+ * 16 on. With 0 % it stops charging at any level.
+ */
 #define XM_SMART_CHARGE_ON		BIT(0)
+#define XM_SMART_CHARGE_LIMIT		BIT(1)
 #define XM_SMART_CHARGE_DCP_2A		BIT(2)
 
 /* XM_TYPEC_ROLE has a bit for the screen and one for an audio device in use */
@@ -321,6 +326,8 @@ struct battery_chg_dev {
 	u32				thermal_fcc_ua;
 	u32				restrict_fcc_ua;
 	bool				fcc_set;
+	/* The firmware may still have charging switched off */
+	bool				charge_disabled;
 	u32				usb_icl_ua;
 	u32				thermal_fcc_step;
 	bool				pps_charger;
@@ -1463,16 +1470,51 @@ static void battery_chg_update_role(struct battery_chg_dev *bcdev)
 	battery_chg_queue(bcdev, &bcdev->role_work, 0);
 }
 
-/* Sends the charge current that follows from all limits */
+/* The charge current that follows from all limits */
+static u32 battery_chg_get_fcc(struct battery_chg_dev *bcdev)
+{
+	if (bcdev->restrict_chg_en)
+		return min(bcdev->thermal_fcc_ua, bcdev->restrict_fcc_ua);
+
+	return bcdev->thermal_fcc_ua;
+}
+
+/*
+ * With a charge current of 0 mA the charger gives nothing at all, and the phone
+ * runs from the battery. breeze's firmware can switch off the charging alone,
+ * so that the charger goes on feeding the phone.
+ */
+static int battery_chg_enable(struct battery_chg_dev *bcdev, bool enable)
+{
+	int rc;
+
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				XM_SMART_CHARGE, XM_SMART_CHARGE_LIMIT |
+				(enable ? 0 : XM_SMART_CHARGE_ON));
+	if (rc < 0)
+		pr_err("Failed to switch charging %s, rc=%d\n",
+			enable ? "on" : "off", rc);
+
+	return rc;
+}
+
+/* Below 2 A the charge pump stops, which doesn't care whether charging is off */
+#define BATT_DISABLED_FCC_UA	300000
+
 static int battery_chg_send_fcc(struct battery_chg_dev *bcdev)
 {
-	u32 fcc_ua = bcdev->thermal_fcc_ua;
-	int rc;
+	u32 fcc_ua = battery_chg_get_fcc(bcdev);
+	int rc, rc_enable = 0;
 
 	lockdep_assert_held(&bcdev->fcc_lock);
 
-	if (bcdev->restrict_chg_en)
-		fcc_ua = min(fcc_ua, bcdev->restrict_fcc_ua);
+	if (!fcc_ua && bcdev->match_data->xiaomi_fw) {
+		bcdev->charge_disabled = true;
+		if (!battery_chg_enable(bcdev, false))
+			fcc_ua = BATT_DISABLED_FCC_UA;
+	} else if (bcdev->charge_disabled) {
+		rc_enable = battery_chg_enable(bcdev, true);
+	}
 
 	bcdev->fcc_set = true;
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
@@ -1482,7 +1524,7 @@ static int battery_chg_send_fcc(struct battery_chg_dev *bcdev)
 	else
 		pr_debug("Set FCC to %u uA\n", fcc_ua);
 
-	return rc;
+	return rc_enable ?: rc;
 }
 
 #define BATT_FCC_REPEAT_MS	5000
@@ -1515,6 +1557,12 @@ static void battery_chg_fcc_work(struct work_struct *work)
 
 	mutex_lock(&bcdev->fcc_lock);
 	rc = battery_chg_send_fcc(bcdev);
+	/*
+	 * Charging has been switched on twice now. The firmware can undo the
+	 * first time if it looks at the battery at that very moment.
+	 */
+	if (!rc && battery_chg_get_fcc(bcdev))
+		bcdev->charge_disabled = false;
 	mutex_unlock(&bcdev->fcc_lock);
 
 	if (rc < 0 && rc != -ENODATA)
@@ -3262,6 +3310,13 @@ reg_error:
 static int battery_chg_remove(struct platform_device *pdev)
 {
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
+
+	/* Nobody else would switch charging on again */
+	mutex_lock(&bcdev->fcc_lock);
+	bcdev->restrict_chg_en = false;
+	if (bcdev->charge_disabled)
+		battery_chg_enable(bcdev, true);
+	mutex_unlock(&bcdev->fcc_lock);
 
 	battery_chg_close(bcdev);
 
