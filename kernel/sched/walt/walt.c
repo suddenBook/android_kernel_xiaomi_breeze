@@ -5553,7 +5553,6 @@ static void walt_init(struct work_struct *work)
 	register_syscore_ops(&walt_syscore_ops);
 	BUG_ON(alloc_related_thread_groups());
 	init_clusters();
-	walt_init_tg_pointers();
 
 	register_walt_hooks();
 	walt_fixup_init();
@@ -5578,6 +5577,8 @@ static void walt_init(struct work_struct *work)
 	walt_update_cluster_topology();
 	walt_remove_cpufreq_efficiencies_available();
 	walt_config();
+	/* Which boosts count for a group depends on the features of the chip */
+	walt_init_tg_pointers();
 	walt_init_cycle_counter();
 
 	stop_machine(walt_init_stop_handler, NULL, NULL);
