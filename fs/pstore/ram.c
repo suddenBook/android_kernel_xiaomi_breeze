@@ -595,7 +595,11 @@ static int ramoops_init_prz(const char *name,
 	}
 
 	label = kasprintf(GFP_KERNEL, "ramoops:%s", name);
-	*prz = persistent_ram_new(*paddr, sz, sig, &cxt->ecc_info,
+	/*
+	 * Without ECC: these zones are written with every message and read at
+	 * every start, which would cost time even if nothing ever crashes.
+	 */
+	*prz = persistent_ram_new(*paddr, sz, sig, NULL,
 				  cxt->memtype, PRZ_FLAG_ZAP_OLD, label);
 	kfree(label);
 	if (IS_ERR(*prz)) {
