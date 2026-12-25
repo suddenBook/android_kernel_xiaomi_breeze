@@ -111,12 +111,26 @@ static void notrace persistent_ram_encode_rs8(struct persistent_ram_zone *prz,
 static int persistent_ram_decode_rs8(struct persistent_ram_zone *prz,
 	void *data, size_t len, uint8_t *ecc)
 {
-	int i;
+	uint8_t buf[255];
+	int i, ret;
 
+	/* A block and its code together can't be longer than this */
+	if (len > sizeof(buf))
+		return -ERANGE;
+
+	/*
+	 * The decoder reads each byte once for each root of the code, which is
+	 * slow in memory that is mapped without cache. So it gets a copy.
+	 */
+	memcpy_fromio(buf, data, len);
 	for (i = 0; i < prz->ecc_info.ecc_size; i++)
 		prz->ecc_info.par[i] = ecc[i];
-	return decode_rs8(prz->rs_decoder, data, prz->ecc_info.par, len,
+	ret = decode_rs8(prz->rs_decoder, buf, prz->ecc_info.par, len,
 				NULL, 0, NULL, 0, NULL);
+	if (ret > 0)
+		memcpy_toio(data, buf, len);
+
+	return ret;
 }
 
 static void notrace persistent_ram_update_ecc(struct persistent_ram_zone *prz,
