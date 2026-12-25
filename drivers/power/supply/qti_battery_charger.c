@@ -155,12 +155,16 @@ enum wireless_property_id {
 enum xm_property_id {
 	XM_LOW_BATTERY_STATE = 25,
 	XM_SMART_CHARGE,
+	XM_TYPEC_ROLE = 35,
 	XM_PROP_MAX,
 };
 
 /* XM_SMART_CHARGE takes the bit of one function, and bit 0 to switch it on */
 #define XM_SMART_CHARGE_ON		BIT(0)
 #define XM_SMART_CHARGE_DCP_2A		BIT(2)
+
+/* XM_TYPEC_ROLE has a bit for the screen and one for an audio device in use */
+#define XM_TYPEC_ROLE_SCREEN_ON		BIT(0)
 
 enum {
 	QTI_POWER_SUPPLY_USB_TYPE_HVDCP = 0x80,
@@ -301,6 +305,12 @@ struct battery_chg_dev {
 	u32				wls_fw_update_time_ms;
 	struct notifier_block		reboot_notifier;
 	u32				adap_type;
+	/* What the open port looks for on breeze follows the screen */
+	struct delayed_work		role_work;
+	int				panel_tries;
+	bool				screen_off;
+	u32				typec_role;
+	atomic_t			role_unknown;
 	struct delayed_work		low_battery_work;
 	int				low_checks;
 	bool				batt_empty;
@@ -1446,6 +1456,13 @@ static void battery_chg_queue(struct battery_chg_dev *bcdev,
 	up_read(&bcdev->state_sem);
 }
 
+static void battery_chg_update_role(struct battery_chg_dev *bcdev)
+{
+	/* Now, also if it waits for another try */
+	cancel_delayed_work(&bcdev->role_work);
+	battery_chg_queue(bcdev, &bcdev->role_work, 0);
+}
+
 /* Sends the charge current that follows from all limits */
 static int battery_chg_send_fcc(struct battery_chg_dev *bcdev)
 {
@@ -1901,6 +1918,10 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	/* A request while the link was down looks as if it had been sent */
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
+	/* The role of the open port is forgotten as well */
+	atomic_set(&bcdev->role_unknown, 1);
+	if (bcdev->match_data->xiaomi_fw)
+		battery_chg_update_role(bcdev);
 	/* Nothing tells of a charger that was changed before that */
 	mod_delayed_work(system_wq, &bcdev->usb_type_work, 0);
 
@@ -2916,6 +2937,18 @@ static void panel_event_notifier_callback(enum panel_event_notifier_tag tag,
 	}
 
 	pr_debug("panel event received, type: %d\n", notification->notif_type);
+	/* A charger or an empty battery must not go unnoticed in the dark */
+	if (bcdev->match_data->xiaomi_fw) {
+		if (notification->notif_type == DRM_PANEL_EVENT_UNBLANK)
+			WRITE_ONCE(bcdev->screen_off, false);
+		else if (notification->notif_type != DRM_PANEL_EVENT_FPS_CHANGE)
+			WRITE_ONCE(bcdev->screen_off, true);
+		else
+			return;
+		battery_chg_update_role(bcdev);
+		return;
+	}
+
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BLANK:
 		battery_chg_notify_disable(bcdev);
@@ -2976,6 +3009,51 @@ static int battery_chg_register_panel_notifier(struct battery_chg_dev *bcdev)
 	pr_debug("register panel notifier successful\n");
 	bcdev->notifier_cookie = cookie;
 	return 0;
+}
+
+#define PANEL_RETRY_MS		2000
+#define PANEL_TRIES		60
+#define ROLE_RETRY_MS		5000
+
+/*
+ * While nothing is plugged in, breeze's firmware lets the port look for chargers
+ * only, or for devices as well, which it then supplies with 5 V. Let it look for
+ * devices while the screen is on, so that a port that gets wet or dirty in a
+ * pocket stays without voltage. The firmware doesn't touch the role of a port
+ * that supplies something, such as a drive or a USB headset. Without a panel
+ * the port always looks for both.
+ */
+static void battery_chg_role_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, role_work);
+	u32 role;
+	int rc;
+
+	/* The panel comes with the display, for which the charger doesn't wait */
+	if (!bcdev->notifier_cookie && bcdev->panel_tries > 0) {
+		bcdev->panel_tries--;
+		if (battery_chg_register_panel_notifier(bcdev) == -EPROBE_DEFER)
+			battery_chg_queue(bcdev, &bcdev->role_work,
+						PANEL_RETRY_MS);
+	}
+
+	role = READ_ONCE(bcdev->screen_off) ? 0 : XM_TYPEC_ROLE_SCREEN_ON;
+	if (!atomic_xchg(&bcdev->role_unknown, 0) && role == bcdev->typec_role)
+		return;
+
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				XM_TYPEC_ROLE, role);
+	if (rc < 0)
+		pr_err("Failed to set the role of the port rc=%d\n", rc);
+	/* -ENODATA is an answer, a refusal that would only come again */
+	if (!rc || rc == -ENODATA) {
+		bcdev->typec_role = role;
+		return;
+	}
+
+	atomic_set(&bcdev->role_unknown, 1);
+	battery_chg_queue(bcdev, &bcdev->role_work, ROLE_RETRY_MS);
 }
 
 static int
@@ -3072,12 +3150,18 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
+	INIT_DELAYED_WORK(&bcdev->role_work, battery_chg_role_work);
+	atomic_set(&bcdev->role_unknown, 1);
+	bcdev->panel_tries = PANEL_TRIES;
 	INIT_DELAYED_WORK(&bcdev->low_battery_work, battery_chg_low_battery_work);
 	bcdev->dev = dev;
 
-	rc = battery_chg_register_panel_notifier(bcdev);
-	if (rc < 0)
-		return rc;
+	/* breeze looks for the panel later, see battery_chg_role_work() */
+	if (!bcdev->match_data->xiaomi_fw) {
+		rc = battery_chg_register_panel_notifier(bcdev);
+		if (rc < 0)
+			return rc;
+	}
 
 	client_data.id = MSG_OWNER_BC;
 	client_data.name = "battery_charger";
@@ -3150,6 +3234,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 	battery_chg_notify_enable(bcdev);
 	device_init_wakeup(bcdev->dev, true);
 	schedule_delayed_work(&bcdev->usb_type_work, 0);
+	if (bcdev->match_data->xiaomi_fw)
+		schedule_delayed_work(&bcdev->role_work, 0);
 
 	rc = get_charge_control_en(bcdev);
 	if (rc < 0)
@@ -3158,6 +3244,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	return 0;
 error:
 	battery_chg_close(bcdev);
+	cancel_delayed_work_sync(&bcdev->role_work);
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_delayed_work_sync(&bcdev->usb_type_work);
@@ -3178,6 +3265,8 @@ static int battery_chg_remove(struct platform_device *pdev)
 
 	battery_chg_close(bcdev);
 
+	/* It registers for the panel, and nothing queues it any more */
+	cancel_delayed_work_sync(&bcdev->role_work);
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
 
