@@ -72,6 +72,7 @@ static inline int qpnp_vib_ldo_poll_status(struct vib_ldo_chip *chip)
 		regmap_update_bits(chip->regmap,
 			chip->base + QPNP_VIB_LDO_REG_EN_CTL,
 			QPNP_VIB_LDO_EN, 0);
+		chip->vib_enabled = false;
 	}
 
 	return ret;
@@ -95,6 +96,7 @@ static int qpnp_vib_ldo_set_voltage(struct vib_ldo_chip *chip, int new_uV)
 		pr_err("regmap write failed, ret=%d\n", ret);
 		return ret;
 	}
+	chip->ldo_uV = new_uV;
 
 	if (chip->vib_enabled) {
 		ret = qpnp_vib_ldo_poll_status(chip);
@@ -104,7 +106,6 @@ static int qpnp_vib_ldo_set_voltage(struct vib_ldo_chip *chip, int new_uV)
 		}
 	}
 
-	chip->ldo_uV = new_uV;
 	return ret;
 }
 
@@ -233,8 +234,11 @@ static ssize_t qpnp_vib_store_vmax(struct device *dev,
 
 	mutex_lock(&chip->lock);
 	chip->vmax_uV = data;
+	/* During the overdrive it takes effect at the end of that */
+	if (chip->vib_enabled && !hrtimer_active(&chip->overdrive_timer))
+		ret = qpnp_vib_ldo_set_voltage(chip, data);
 	mutex_unlock(&chip->lock);
-	return count;
+	return ret < 0 ? ret : count;
 }
 
 static struct device_attribute qpnp_vib_attrs =
@@ -294,7 +298,9 @@ static int qpnp_vib_brightness_set(struct led_classdev *cdev,
 	chip->state = level;
 
 	if (chip->state) {
+		mutex_lock(&chip->lock);
 		ret = qpnp_vibrator_play_on(chip);
+		mutex_unlock(&chip->lock);
 		if (ret < 0)
 			pr_err("set vibrator-on failed, ret=%d\n", ret);
 	} else {
@@ -302,7 +308,9 @@ static int qpnp_vib_brightness_set(struct led_classdev *cdev,
 			hrtimer_cancel(&chip->overdrive_timer);
 			cancel_work_sync(&chip->overdrive_work);
 		}
+		mutex_lock(&chip->lock);
 		ret = qpnp_vib_ldo_enable(chip, false);
+		mutex_unlock(&chip->lock);
 	}
 
 	pr_debug("vibrator state=%d\n", chip->state);
