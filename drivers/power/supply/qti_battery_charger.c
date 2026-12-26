@@ -309,6 +309,8 @@ struct battery_chg_dev {
 	u16				wls_fw_crc;
 	u32				wls_fw_update_time_ms;
 	struct notifier_block		reboot_notifier;
+	/* Held while a plain charger may come back */
+	struct wakeup_source		*charge_ws;
 	u32				adap_type;
 	/* What the open port looks for on breeze follows the screen */
 	struct delayed_work		role_work;
@@ -319,7 +321,11 @@ struct battery_chg_dev {
 	struct delayed_work		low_battery_work;
 	int				low_checks;
 	bool				batt_empty;
+	/* 2 A from plain chargers: the switch, and whether it is held back for now */
 	bool				dcp_2a_en;
+	bool				dcp_2a_held;
+	struct mutex			dcp_lock;
+	struct delayed_work		dcp_work;
 	/* Protects the limits of the charge current and the order in which they are sent */
 	struct mutex			fcc_lock;
 	struct delayed_work		fcc_work;
@@ -893,6 +899,49 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 static struct power_supply_desc usb_psy_desc;
 
 static void battery_chg_set_charger(struct battery_chg_dev *bcdev, bool pps);
+static int battery_chg_send_dcp_2a(struct battery_chg_dev *bcdev);
+
+/* A charger with nothing but 5 V. The firmware reports some with more as well */
+static bool battery_chg_is_dcp(u32 adap_type)
+{
+	return adap_type == POWER_SUPPLY_USB_TYPE_DCP ||
+		adap_type == POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+}
+
+#define DCP_RETURN_MS		10000
+
+/*
+ * Nobody can see what a plain charger is made for. If its voltage sags, the
+ * charger chip takes less by itself, but a weak one may switch off instead and
+ * come back a moment later, again and again. So hold the 2 A back as soon as
+ * such a charger goes, because the firmware only looks at the switch when it
+ * finds a charger. One that comes back soon gets 1.5 A until it is unplugged,
+ * and after some seconds without any charger the next one gets 2 A again.
+ */
+static void battery_chg_set_adap_type(struct battery_chg_dev *bcdev,
+					u32 adap_type)
+{
+	mutex_lock(&bcdev->dcp_lock);
+	if (adap_type != POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+		__pm_relax(bcdev->charge_ws);
+		if (bcdev->dcp_2a_held) {
+			cancel_delayed_work(&bcdev->dcp_work);
+			if (battery_chg_is_dcp(adap_type))
+				pr_info("Charger was away for a moment, no 2 A at 5 V until it is unplugged\n");
+		}
+	} else if (bcdev->dcp_2a_held || (bcdev->dcp_2a_en &&
+				battery_chg_is_dcp(bcdev->adap_type))) {
+		bcdev->dcp_2a_held = true;
+		/* Not to sleep before the next charger can have 2 A */
+		__pm_wakeup_event(bcdev->charge_ws,
+				DCP_RETURN_MS + MSEC_PER_SEC);
+		mod_delayed_work(system_wq, &bcdev->dcp_work,
+				msecs_to_jiffies(DCP_RETURN_MS));
+		battery_chg_send_dcp_2a(bcdev);
+	}
+	bcdev->adap_type = adap_type;
+	mutex_unlock(&bcdev->dcp_lock);
+}
 
 #define USB_TYPE_RETRY_MS	5000
 
@@ -901,6 +950,7 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
 					struct battery_chg_dev, usb_type_work);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+	u32 adap_type;
 	int rc;
 
 	/* Without notifications nobody would hear of the next charger */
@@ -916,26 +966,29 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 		return;
 	}
 
-	bcdev->adap_type = pst->prop[USB_ADAP_TYPE];
-
+	/* The messages below take time, and others read the property as well */
+	adap_type = pst->prop[USB_ADAP_TYPE];
 	battery_chg_set_charger(bcdev,
-		pst->prop[USB_ADAP_TYPE] == POWER_SUPPLY_USB_TYPE_PD_PPS);
+		adap_type == POWER_SUPPLY_USB_TYPE_PD_PPS);
 
-	if (pst->prop[USB_ADAP_TYPE] == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+	if (adap_type != bcdev->adap_type)
+		battery_chg_set_adap_type(bcdev, adap_type);
+
+	if (adap_type == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
 		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
 		pr_debug("Unknown USB adapter type\n");
 		return;
 	}
 
 	/* Reset usb_icl_ua whenever USB adapter type changes */
-	if (pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_SDP &&
-	    pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_CDP &&
-	    pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_PD)
+	if (adap_type != POWER_SUPPLY_USB_TYPE_SDP &&
+	    adap_type != POWER_SUPPLY_USB_TYPE_CDP &&
+	    adap_type != POWER_SUPPLY_USB_TYPE_PD)
 		bcdev->usb_icl_ua = 0;
 
-	pr_debug("usb_adap_type: %u\n", pst->prop[USB_ADAP_TYPE]);
+	pr_debug("usb_adap_type: %u\n", adap_type);
 
-	switch (pst->prop[USB_ADAP_TYPE]) {
+	switch (adap_type) {
 	case POWER_SUPPLY_USB_TYPE_SDP:
 		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
 		break;
@@ -1543,8 +1596,12 @@ static int battery_chg_update_fcc(struct battery_chg_dev *bcdev)
 	/* The time counts from the last change */
 	cancel_delayed_work(&bcdev->fcc_work);
 	/* -ENODATA is an answer, a refusal that would only come again */
-	if (rc != -ENODATA)
+	if (rc != -ENODATA) {
+		/* Not to sleep before the repeat, no timer runs then */
+		pm_wakeup_dev_event(bcdev->dev,
+				BATT_FCC_REPEAT_MS + MSEC_PER_SEC, false);
 		battery_chg_queue(bcdev, &bcdev->fcc_work, BATT_FCC_REPEAT_MS);
+	}
 
 	return rc;
 }
@@ -1945,16 +2002,54 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 
 /*
  * The firmware takes 1.5 A from a charger that has nothing but 5 V, and 2 A if
- * it is told to. A weak charger may lower its voltage or switch off then.
+ * it is told to before it finds the charger.
  */
-static int battery_chg_set_dcp_2a(struct battery_chg_dev *bcdev, bool enable)
+static int battery_chg_send_dcp_2a(struct battery_chg_dev *bcdev)
 {
-	if (!bcdev->match_data->xiaomi_fw)
-		return -EOPNOTSUPP;
+	bool enable = bcdev->dcp_2a_en && !bcdev->dcp_2a_held;
+	int rc;
 
-	return write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+	lockdep_assert_held(&bcdev->dcp_lock);
+
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_SMART_CHARGE, XM_SMART_CHARGE_DCP_2A |
 				(enable ? XM_SMART_CHARGE_ON : 0));
+	if (rc < 0)
+		pr_err("Failed to allow %s A from plain chargers, rc=%d\n",
+			enable ? "2" : "1.5", rc);
+
+	return rc;
+}
+
+#define DCP_RETRY_MS		5000
+
+static void battery_chg_update_dcp_2a(struct battery_chg_dev *bcdev)
+{
+	int rc;
+
+	if (!bcdev->match_data->xiaomi_fw)
+		return;
+
+	mutex_lock(&bcdev->dcp_lock);
+	rc = battery_chg_send_dcp_2a(bcdev);
+	mutex_unlock(&bcdev->dcp_lock);
+
+	/* -ENODATA is an answer, a refusal that would only come again */
+	if (rc < 0 && rc != -ENODATA)
+		battery_chg_queue(bcdev, &bcdev->dcp_work, DCP_RETRY_MS);
+}
+
+static void battery_chg_dcp_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, dcp_work);
+
+	mutex_lock(&bcdev->dcp_lock);
+	if (bcdev->adap_type == POWER_SUPPLY_USB_TYPE_UNKNOWN)
+		bcdev->dcp_2a_held = false;
+	mutex_unlock(&bcdev->dcp_lock);
+
+	battery_chg_update_dcp_2a(bcdev);
 }
 
 static void battery_chg_subsys_up_work(struct work_struct *work)
@@ -1970,7 +2065,15 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	atomic_set(&bcdev->role_unknown, 1);
 	if (bcdev->match_data->xiaomi_fw)
 		battery_chg_update_role(bcdev);
-	/* Nothing tells of a charger that was changed before that */
+	/*
+	 * Nothing tells of a charger that was changed before that. The firmware
+	 * may find none at first, and that isn't one that has been unplugged.
+	 */
+	cancel_delayed_work_sync(&bcdev->usb_type_work);
+	mutex_lock(&bcdev->dcp_lock);
+	if (!bcdev->dcp_2a_held)
+		bcdev->adap_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	mutex_unlock(&bcdev->dcp_lock);
 	mod_delayed_work(system_wq, &bcdev->usb_type_work, 0);
 
 	/*
@@ -1987,7 +2090,7 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	mutex_unlock(&bcdev->fcc_lock);
 
 	if (bcdev->dcp_2a_en)
-		battery_chg_set_dcp_2a(bcdev, true);
+		battery_chg_update_dcp_2a(bcdev);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -2726,19 +2829,24 @@ static ssize_t dcp_2a_en_store(const struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
+	bool val, old;
 	int rc;
-	bool val;
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	rc = battery_chg_set_dcp_2a(bcdev, val);
-	if (rc < 0)
-		return rc;
+	if (!bcdev->match_data->xiaomi_fw)
+		return -EOPNOTSUPP;
 
+	mutex_lock(&bcdev->dcp_lock);
+	old = bcdev->dcp_2a_en;
 	bcdev->dcp_2a_en = val;
+	rc = battery_chg_send_dcp_2a(bcdev);
+	if (rc < 0)
+		bcdev->dcp_2a_en = old;
+	mutex_unlock(&bcdev->dcp_lock);
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t dcp_2a_en_show(const struct class *c,
@@ -3190,6 +3298,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	mutex_init(&bcdev->rw_lock);
 	spin_lock_init(&bcdev->ack_lock);
 	mutex_init(&bcdev->fcc_lock);
+	mutex_init(&bcdev->dcp_lock);
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
@@ -3198,6 +3307,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
+	INIT_DELAYED_WORK(&bcdev->dcp_work, battery_chg_dcp_work);
 	INIT_DELAYED_WORK(&bcdev->role_work, battery_chg_role_work);
 	atomic_set(&bcdev->role_unknown, 1);
 	bcdev->panel_tries = PANEL_TRIES;
@@ -3209,6 +3319,12 @@ static int battery_chg_probe(struct platform_device *pdev)
 		rc = battery_chg_register_panel_notifier(bcdev);
 		if (rc < 0)
 			return rc;
+	}
+
+	bcdev->charge_ws = wakeup_source_register(dev, "battery_charging");
+	if (!bcdev->charge_ws) {
+		rc = -ENOMEM;
+		goto reg_error;
 	}
 
 	client_data.id = MSG_OWNER_BC;
@@ -3298,10 +3414,12 @@ error:
 	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
+	cancel_delayed_work_sync(&bcdev->dcp_work);
 	cancel_delayed_work_sync(&bcdev->low_battery_work);
 	complete(&bcdev->ack);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 reg_error:
+	wakeup_source_unregister(bcdev->charge_ws);
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
 	return rc;
@@ -3333,7 +3451,9 @@ static int battery_chg_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->battery_check_work);
 	cancel_delayed_work_sync(&bcdev->fcc_work);
+	cancel_delayed_work_sync(&bcdev->dcp_work);
 	cancel_delayed_work_sync(&bcdev->low_battery_work);
+	wakeup_source_unregister(bcdev->charge_ws);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 
 	return 0;
