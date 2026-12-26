@@ -2023,6 +2023,7 @@ static int battery_chg_send_dcp_2a(struct battery_chg_dev *bcdev)
 
 #define DCP_RETRY_MS		5000
 
+/* The firmware starts with 1.5 A, so tell it at each of its starts */
 static void battery_chg_update_dcp_2a(struct battery_chg_dev *bcdev)
 {
 	int rc;
@@ -2058,6 +2059,9 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 					struct battery_chg_dev, subsys_up_work);
 	int rc;
 
+	/* First of all, because the firmware is looking for a charger right now */
+	battery_chg_update_dcp_2a(bcdev);
+
 	/* A request while the link was down looks as if it had been sent */
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
@@ -2088,9 +2092,6 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	if (bcdev->fcc_set)
 		battery_chg_update_fcc(bcdev);
 	mutex_unlock(&bcdev->fcc_lock);
-
-	if (bcdev->dcp_2a_en)
-		battery_chg_update_dcp_2a(bcdev);
 
 	if (bcdev->usb_icl_ua) {
 		rc = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
@@ -3308,6 +3309,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_WORK(&bcdev->battery_check_work, battery_chg_check_status_work);
 	INIT_DELAYED_WORK(&bcdev->fcc_work, battery_chg_fcc_work);
 	INIT_DELAYED_WORK(&bcdev->dcp_work, battery_chg_dcp_work);
+	bcdev->dcp_2a_en = bcdev->match_data->xiaomi_fw;
 	INIT_DELAYED_WORK(&bcdev->role_work, battery_chg_role_work);
 	atomic_set(&bcdev->role_unknown, 1);
 	bcdev->panel_tries = PANEL_TRIES;
@@ -3351,6 +3353,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 	 */
 	bcdev->initialized = true;
 	up_write(&bcdev->state_sem);
+
+	battery_chg_update_dcp_2a(bcdev);
 
 	bcdev->reboot_notifier.notifier_call = battery_chg_reboot_notify;
 	bcdev->reboot_notifier.priority = 255;
