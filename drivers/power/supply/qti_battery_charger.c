@@ -321,6 +321,7 @@ struct battery_chg_dev {
 	struct delayed_work		low_battery_work;
 	int				low_checks;
 	bool				batt_empty;
+	int				shown_level;
 	/* 2 A from plain chargers: the switch, and whether it is held back for now */
 	bool				dcp_2a_en;
 	bool				dcp_2a_held;
@@ -1686,6 +1687,7 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 /* One check per second */
 #define BATT_LOW_CHECKS		30
 #define BATT_EMPTY_CHECKS	3
+#define BATT_CRITICAL_CHECKS	10
 #define BATT_LOW_AWAKE_MS	1500
 
 /* Values of XM_LOW_BATTERY_STATE */
@@ -1719,8 +1721,10 @@ static int battery_chg_level(struct battery_chg_dev *bcdev, u32 capacity)
  *
  * Like HyperOS, call the battery empty 30 s after state 1 was seen with 1 % left,
  * unless a charger is plugged in meanwhile. In state 2 do it after some more
- * checks. Android shuts down when it sees 0 %. If nobody does, as in recovery,
- * switch off in state 2 after another 30 s, before the voltage collapses.
+ * checks. Android shuts down when it sees 0 %, or with a charger 10 s later,
+ * when the battery is called critical: a peak of the load may be over by then. If
+ * nobody does, as in recovery, switch off in state 2 after another 30 s, before the
+ * voltage collapses.
  */
 static void battery_chg_low_battery_work(struct work_struct *work)
 {
@@ -1770,6 +1774,9 @@ static void battery_chg_low_battery_work(struct work_struct *work)
 		bcdev->low_checks = 0;
 		if (pst->psy)
 			power_supply_changed(pst->psy);
+	} else if (empty && bcdev->low_checks == BATT_CRITICAL_CHECKS) {
+		if (pst->psy)
+			power_supply_changed(pst->psy);
 	} else if (state == BATT_STATE_EMPTY &&
 		   bcdev->low_checks > BATT_LOW_CHECKS) {
 		pr_emerg("Battery is empty, switching off\n");
@@ -1786,6 +1793,39 @@ static void battery_chg_low_battery_work(struct work_struct *work)
 		schedule_delayed_work(&bcdev->low_battery_work, 10 * HZ);
 }
 
+/*
+ * Android shuts down as soon as this is critical. Without it, it does so at 0 %
+ * unless the status is Charging, and a charger that gives less than the phone
+ * takes keeps that status until the driver cuts the power. Once this exists,
+ * Android no longer looks at 0 % by itself, so say critical there as well.
+ *
+ * This is about the level that was read last, because the firmware counts how
+ * often the charge is read when it looks for an empty battery.
+ */
+static int battery_chg_capacity_level(struct battery_chg_dev *bcdev,
+				      struct psy_state *pst)
+{
+	int rc;
+
+	if (bcdev->shown_level < 0)
+		return POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
+	if (bcdev->shown_level >= 100)
+		return POWER_SUPPLY_CAPACITY_LEVEL_FULL;
+	if (bcdev->shown_level > 0)
+		return POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+
+	if (bcdev->batt_empty && bcdev->low_checks >= BATT_CRITICAL_CHECKS)
+		return POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+
+	rc = read_property_id(bcdev, pst, BATT_STATUS);
+	if (rc)
+		return rc;
+
+	return pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_CHARGING ?
+		POWER_SUPPLY_CAPACITY_LEVEL_NORMAL :
+		POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
+}
+
 static int battery_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		union power_supply_propval *pval)
@@ -1795,6 +1835,14 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	int prop_id, rc;
 
 	pval->intval = -ENODATA;
+
+	if (prop == POWER_SUPPLY_PROP_CAPACITY_LEVEL) {
+		rc = battery_chg_capacity_level(bcdev, pst);
+		if (rc < 0)
+			return rc;
+		pval->intval = rc;
+		return 0;
+	}
 
 	/*
 	 * The prop id of TIME_TO_FULL_NOW and TIME_TO_FULL_AVG is same.
@@ -1820,6 +1868,7 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
 		   (bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100))
 			pval->intval = bcdev->fake_soc;
+		bcdev->shown_level = pval->intval;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		pval->intval = DIV_ROUND_CLOSEST((int)pst->prop[prop_id], 10);
@@ -1872,6 +1921,7 @@ static enum power_supply_property battery_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -1911,6 +1961,7 @@ static enum power_supply_property battery_props_waipio[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
@@ -3369,6 +3420,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->restrict_fcc_ua = DEFAULT_RESTRICT_FCC_UA;
 	platform_set_drvdata(pdev, bcdev);
 	bcdev->fake_soc = -EINVAL;
+	bcdev->shown_level = -ENODATA;
 	rc = battery_chg_init_psy(bcdev);
 	if (rc < 0)
 		goto error;
